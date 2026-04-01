@@ -203,8 +203,13 @@ def detect_gaps_in_slice(slice_data, gap_threshold):
         dist = p2_2d[0] - p1_2d[0]   # 1D distance along the sorting axis
 
         if dist > gap_threshold:
-            gap_pairs_2d.append((p1_2d.copy(), p2_2d.copy(), float(dist)))
-            gap_pairs_3d.append((p1_3d.copy(), p2_3d.copy(), float(dist)))
+            # Isolation Filter: Check if p1 and p2 have supporting neighbors
+            is_valid_left = (i == 0) or ((p1_2d[0] - pts_2d_sorted[i - 1][0]) <= gap_threshold)
+            is_valid_right = (i + 1 == len(pts_2d_sorted) - 1) or ((pts_2d_sorted[i + 2][0] - p2_2d[0]) <= gap_threshold)
+
+            if is_valid_left and is_valid_right:
+                gap_pairs_2d.append((p1_2d.copy(), p2_2d.copy(), float(dist)))
+                gap_pairs_3d.append((p1_3d.copy(), p2_3d.copy(), float(dist)))
 
     return gap_pairs_2d, gap_pairs_3d
 
@@ -601,6 +606,7 @@ def process_point_cloud(points,
                         gap_threshold=None,
                         num_points_per_gap=20,
                         neighbor_k=5,
+                        use_sor=True,
                         sor_k=10,
                         sor_std_multiplier=2.0,
                         verbose=True):
@@ -627,12 +633,18 @@ def process_point_cloud(points,
 
     # ---- Step 1: SOR in PCA Space ----
     t0 = _time.perf_counter()
-    if verbose:
-        print(f"[SOR] Input: {len(pts_pca)} points")
-    inlier_mask = statistical_outlier_removal(pts_pca, k=sor_k, std_multiplier=sor_std_multiplier)
-    pts_clean   = pts_pca[inlier_mask]
-    if verbose:
-        print(f"[SOR] After outlier removal: {len(pts_clean)} points  ({len(pts_clean)/len(pts_pca)*100:.1f}%)")
+    if use_sor:
+        if verbose:
+            print(f"[SOR] Input: {len(pts_pca)} points")
+        inlier_mask = statistical_outlier_removal(pts_pca, k=sor_k, std_multiplier=sor_std_multiplier)
+        pts_clean   = pts_pca[inlier_mask]
+        if verbose:
+            print(f"[SOR] After outlier removal: {len(pts_clean)} points  ({len(pts_clean)/len(pts_pca)*100:.1f}%)")
+    else:
+        inlier_mask = np.ones(len(pts_pca), dtype=bool)
+        pts_clean = pts_pca.copy()
+        if verbose:
+            print(f"[SOR] Skipped (use_sor=False), using all {len(pts_clean)} points.")
     timings['sor'] = _time.perf_counter() - t0
 
     # ---- Auto-Tuning: KDTree-based avg_point_spacing ----
@@ -663,6 +675,36 @@ def process_point_cloud(points,
     if verbose:
         print(f"[Axis2] Processing {axis_2}-axis slicing (Secondary Scaffold) ...")
     secondary_gaps = process_axis(pts_clean, axis_2, slice_thickness, gap_threshold)
+    
+    # Apply 3D Isolation Filter via cKDTree boundary neighboring check
+    def filter_gaps_by_boundary_neighbors(gaps, radius):
+        if not gaps:
+            return []
+            
+        all_bnd_pts = []
+        for g in gaps:
+            all_bnd_pts.append(g[0])
+            all_bnd_pts.append(g[1])
+            
+        tree = cKDTree(np.array(all_bnd_pts))
+        valid_gaps = []
+        
+        for g in gaps:
+            p_left, p_right, dist, axis_val = g
+            # Check if left point and right point have other boundary points nearby
+            neighbors_left = tree.query_ball_point(p_left, radius)
+            neighbors_right = tree.query_ball_point(p_right, radius)
+            
+            # If > 1, it means it has neighbors other than itself
+            if len(neighbors_left) > 1 and len(neighbors_right) > 1:
+                valid_gaps.append(g)
+                
+        return valid_gaps
+
+    radius_filter = slice_thickness * 2.0
+    primary_gaps = filter_gaps_by_boundary_neighbors(primary_gaps, radius_filter)
+    secondary_gaps = filter_gaps_by_boundary_neighbors(secondary_gaps, radius_filter)
+    
     timings['gap_detection'] = _time.perf_counter() - t0
 
     # ---- Step 3: RBF Surface Reconstruction ----
@@ -766,6 +808,7 @@ if __name__ == '__main__':
     parser.add_argument('--slice_thickness', type=float, default=None)
     parser.add_argument('--gap_threshold',    type=float, default=None)
     parser.add_argument('--num_points',       type=int,   default=20)
+    parser.add_argument('--no_sor',           action='store_true', help='Disable Statistical Outlier Removal')
     args = parser.parse_args()
 
     # Load points
@@ -781,6 +824,7 @@ if __name__ == '__main__':
         slice_thickness=args.slice_thickness,
         gap_threshold=args.gap_threshold,
         num_points_per_gap=args.num_points,
+        use_sor=not args.no_sor,
     )
 
     # Save output
